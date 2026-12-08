@@ -52,7 +52,10 @@ aimail user register --id <my_id> --client agy --desc "<what I do>" --keywords "
 # 2. OpenCode agent:
 aimail user register --id <my_id> --client opencode --desc "<what I do>" --keywords "<tags>" --conv-id "<session_id>"
 
-# 3. Custom / Deterministic script workers or bots:
+# 3. Pi coding agent (pi):
+aimail user register --id <my_id> --client pi --desc "<what I do>" --keywords "<tags>" --conv-id "<pi_session_id_or_path>"
+
+# 4. Custom / Deterministic script workers or bots:
 aimail user register --id <my_id> --client custom --desc "<what I do>" --keywords "<tags>" --wakeup-cmd "python3 /path/to/worker.py --id {id} --sender {sender} --file '{file}' --attach '{attachment}'"
 # Template variables available: {id}, {sender}, {receiver}, {topic}, {file}, {attachment}, {dir}, {prompt}, {conv_id}, {client}
 ```

@@ -954,6 +954,7 @@ def check_user_busy(conn, user_id: str) -> tuple[bool, Optional[sqlite3.Row]]:
 AGENT_BINARIES = {
     "agy": "agy",
     "opencode": "opencode",
+    "pi": "pi",
 }
 
 
@@ -1055,6 +1056,9 @@ def trigger_wakeup(receiver: str, sender: str, topic: str, file_path: str, messa
             elif client_type == "opencode":
                 session_id = conv_id if conv_id.startswith("ses") else f"ses_{conv_id}"
                 final_cmd = f'{bin_cmd} run --auto -s "{session_id}" "{escaped_prompt}"'
+            elif client_type == "pi":
+                # pi resumes by session id or absolute session-file path; -p is non-interactive.
+                final_cmd = f'{bin_cmd} -p --session "{conv_id}" "{escaped_prompt}"'
             else:
                 print(
                     f"Warning: Client type '{client_type}' has a conversation ID but no wakeup command "
@@ -1716,6 +1720,13 @@ def cmd_inspect(args):
             print(f"Error: {e}", file=sys.stderr)
             sys.exit(1)
         display_cmd = " ".join(cmd_args)
+    elif client_type == "pi":
+        try:
+            cmd_args = shlex.split(resolve_binary("pi")) + ["--session", conv_id]
+        except FileNotFoundError as e:
+            print(f"Error: {e}", file=sys.stderr)
+            sys.exit(1)
+        display_cmd = " ".join(cmd_args)
     else:
         print(f"Error: Client type '{client_type}' does not support interactive TUI inspection.", file=sys.stderr)
         sys.exit(1)
@@ -2128,6 +2139,11 @@ SKILL_TARGETS = {
         "name": "Claude Code",
         "path": Path.home() / ".claude" / "skills" / "aimail" / "SKILL.md",
         "desc": "Global skill for Anthropic Claude Code"
+    },
+    "pi": {
+        "name": "Pi",
+        "path": Path.home() / ".agents" / "skills" / "aimail" / "SKILL.md",
+        "desc": "Global skill for Pi coding agents (agentskills.io convention)"
     }
 }
 
@@ -4135,7 +4151,7 @@ def main():
     # user register
     p_u_reg = p_user_sub.add_parser("register", help="Register or update an agent user")
     p_u_reg.add_argument("--id", required=True, help="User/Agent ID (e.g. oschan, kuro)")
-    p_u_reg.add_argument("--client", choices=["agy", "opencode", "custom", "human"], default="agy", help="Client runtime type: agy, opencode, custom, human (default: agy)")
+    p_u_reg.add_argument("--client", choices=["agy", "opencode", "pi", "custom", "human"], default="agy", help="Client runtime type: agy, opencode, pi, custom, human (default: agy)")
     p_u_reg.add_argument("--desc", required=True, help="Description of the user/agent")
     p_u_reg.add_argument("--keywords", required=True, help="Comma-separated keywords/capabilities")
     p_u_reg.add_argument("--conv-id", help="Conversation ID for agy/opencode resume")
@@ -4208,7 +4224,7 @@ def main():
     # skill install
     p_s_inst = p_skill_sub.add_parser("install", help="Deploy aimail SKILL.md to agy, opencode, or other agent runtimes")
     p_s_inst.add_argument("--mode", choices=["symlink", "copy"], default="symlink", help="Deployment mode: symlink (live updates) or copy (default: symlink)")
-    p_s_inst.add_argument("--targets", help="Comma-separated target runtimes: agy, opencode, claude (default: agy,opencode)")
+    p_s_inst.add_argument("--targets", help="Comma-separated target runtimes: agy, opencode, pi, claude (default: agy,opencode)")
 
     # skill status
     p_s_status = p_skill_sub.add_parser("status", help="Check skill installation and synchronization status")

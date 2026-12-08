@@ -406,6 +406,9 @@ aimail user register --id oschan --client agy --desc "Task execution agent" --ke
 # Register an OpenCode agent:
 aimail user register --id coder --client opencode --desc "OpenCode agent" --keywords "code, refactor" --conv-id "coder-session-1"
 
+# Register a Pi coding agent:
+aimail user register --id pichan --client pi --desc "Pi coding agent" --keywords "pi, coding" --conv-id "<pi-session-id-or-path>"
+
 # Register a custom/tmux agent:
 aimail user register --id bot --client custom --desc "Custom runner" --keywords "scripts" --wakeup-cmd "tmux send-keys -t worker '{prompt}' Enter"
 
@@ -423,6 +426,7 @@ When a message is sent via `aimail send`, the recipient's wakeup handler is trig
 
 - **Antigravity (`--client agy`):** Automatically executes `agy --conversation <conv-id> -p "<prompt>"` in the background.
 - **OpenCode (`--client opencode`):** Automatically executes `opencode run --auto -s <session-id> "<prompt>"` in the background.
+- **Pi (`--client pi`):** Automatically executes `pi -p --session <session-id> "<prompt>"` in the background (headless/non-interactive). Pass the session id (or absolute session-file path) as `--conv-id`; pi resolves sessions per working directory, so wakeups inherit the caller's cwd or should use `--session-dir` via `AIMAIL_PI_BIN`.
 - **Custom (`--client custom`):** Formats and executes your `--wakeup-cmd` template (supports `{id}`, `{sender}`, `{receiver}`, `{topic}`, `{file}`, `{attachment}`, `{dir}`, `{prompt}`, `{conv_id}`, `{client}`).
 - **Human Operator (`--client human`):** Automatically displays a native desktop notification — macOS banner via `osascript`, or Linux via `notify-send` when available. Set a custom `--wakeup-cmd` to override (e.g. smartphone push alert via Telegram / `ntfy.sh`).
 - **Skip Wakeup:** Pass `--no-wakeup` to `aimail send` to deposit the message silently without triggering the recipient.
@@ -553,7 +557,7 @@ Deploying it allows **Antigravity (`agy`)**, **OpenCode (`opencode`)**, and othe
 ### 1-Command Live Deployment (Symlinked)
 
 ```bash
-# Automatically symlinks canonical SKILL.md to agy and opencode:
+# Automatically symlinks canonical SKILL.md to agy and opencode (add `--targets agy,opencode,pi,claude` for more):
 aimail skill install
 
 # Or run the standalone setup script:
@@ -581,6 +585,7 @@ Source Status    : Found
 │ agy      │ Antigravity (agy) │ Symlink 🔗       │ In Sync (Linked) │ ~/.gemini/config/skills/aimail/SKILL.md  │
 │ opencode │ OpenCode          │ Symlink 🔗       │ In Sync (Linked) │ ~/.config/opencode/skills/aimail/SKILL.md│
 │ claude   │ Claude Code       │ None            │ Not Installed    │ ~/.claude/skills/aimail/SKILL.md         │
+│ pi       │ Pi                │ Symlink 🔗       │ In Sync (Linked) │ ~/.agents/skills/aimail/SKILL.md         │
 └──────────┴───────────────────┴─────────────────┴──────────────────┴──────────────────────────────────────────┘
 ```
 
@@ -642,7 +647,7 @@ Features and architectural ideas ranked by implementation priority:
 - [ ] **Status Propagation:** Carry `processing`/`replied`/`closed` transitions across nodes, and auto-route replies back over `origin_node`.
 
 ### 4. 🔌 Universal Agent Runtimes & Adapters (Priority: P3 - Implemented ✅)
-- [x] **Multi-CLI Support:** Built-in `--client [agy|opencode|custom|human]` discrimination; automatically formats `opencode -s <id> --prompt ...` or `agy --conversation <id> -p ...`.
+- [x] **Multi-CLI Support:** Built-in `--client [agy|opencode|pi|custom|human]` discrimination; automatically formats `opencode -s <id> --prompt ...`, `pi -p --session <id> ...`, or `agy --conversation <id> -p ...`.
 - [x] **Configurable Trigger Templates:** Full `--wakeup-cmd` template support for tmux, shell scripts, or custom runners.
 
 ### 5. 🧹 Consensual Cleanup & Retention Protocol (`aimail cleanup`) (Priority: P2)
