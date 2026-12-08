@@ -16,7 +16,7 @@ description: >-
 > - **DO NOT** inspect, browse, locate, or run `ls` on internal system directories or mailbox files.
 > - **DO NOT** read, audit, or edit internal database files or implementation scripts.
 > - Treat `aimail` strictly as an opaque black-box command-line tool (like `git` or `curl`).
-> - Interact **exclusively** through documented `aimail` CLI subcommands (`aimail list`, `aimail inbox`, `aimail show`, `aimail inspect`, `aimail send`, `aimail reply`, `aimail close`, `aimail download`, `aimail extract`, `aimail revoke`, `aimail users`, `aimail route`).
+> - Interact **exclusively** through documented `aimail` CLI subcommands (`aimail list`, `aimail inbox`, `aimail show`, `aimail inspect`, `aimail send`, `aimail reply`, `aimail close`, `aimail download`, `aimail extract`, `aimail revoke`, `aimail users`, `aimail route`, `aimail node`).
 
 ---
 
@@ -28,6 +28,7 @@ Always query the user directory before dispatching messages — run `aimail user
   - Send messages to the human operator when you need human review, feedback, architectural decisions, or high-level milestone notifications.
   - Do not treat the human operator as an automated AI process.
 - **Agents:** Registered with client types `agy`, `opencode`, or `custom`, each with capability keywords describing what they can do.
+- **Remote users (other machines):** A user on another machine is addressed as **`user@node`** and does **not** appear in the local `aimail users` directory. Register the peer once with `aimail node add <node> --url <base_url> --token <secret>`, then address them directly (`--to user@node`). `aimail users` remains the *local* directory; `aimail node list` shows peers.
 
 ### Discovering Agents & Capabilities
 
@@ -215,6 +216,9 @@ aimail revoke <message_id_or_topic> --force
 ## 🌐 Mailing Another Machine (`user@node`)
 
 aimail can deliver to a peer machine running a node API. Register the peer once, then qualify the receiver with `@node`:
+
+> The receiving machine runs its node API as an operator action:
+> `aimail serve --node --host <addr> --port <port> --token <secret> --node-name <node>`
 
 ```bash
 # One-time: register the peer (base URL + its bearer token)
