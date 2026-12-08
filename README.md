@@ -498,6 +498,52 @@ aimail reply {id} --content "Build succeeded. 42 tests passed." --status replied
 
 ---
 
+## 🌐 Cross-Node Transport (REST)
+
+aimail can deliver messages between machines over a small HTTP API. One node exposes the API; another addresses it with `user@node`. The protocol is deliberately thin and the payload stays a normal Markdown file on the receiving side.
+
+### On the receiving node
+```bash
+# Serve a peer API (deposit + pull only). Bind loopback or a private network
+# (e.g. Tailscale); do not expose it publicly without a TLS reverse proxy.
+aimail serve --node --host 0.0.0.0 --port 8765 --token "$AIMAIL_TOKEN" --node-name gpu
+```
+
+### On the sending node
+```bash
+# Register the peer once (base URL + its bearer token):
+aimail node add gpu --url http://gpu-host:8765 --token "$AIMAIL_TOKEN"
+aimail node list
+
+# Address the receiver as user@node:
+aimail send --from alice --to bob@gpu --topic hello -c "hello from another machine"
+aimail send --from alice@laptop --to bob@gpu --topic with_file -f spec.md -a payload.tar.xz
+```
+
+### Semantics
+- **Push delivery:** the sender POSTs the message; the receiving node writes it into its own mailbox, indexes it, and decides *locally* whether to wake an agent.
+- **Local wake stays local:** a peer request is inert — it can only **deposit**, never run arbitrary commands. The receiving node's own `trigger_wakeup` handles attention.
+- **Idempotent:** every message carries a global `msg_uuid`; retrying a delivery with the same uuid is a no-op.
+- **Origin tracked:** a qualified sender (`alice@laptop`) records `origin_node = laptop`, so replies can be routed later.
+- **Authenticated:** bearer token. `--node` refuses to start without `--token`.
+
+### Node API
+| Method | Path | Purpose |
+|---|---|---|
+| GET | `/node/health` | liveness, node name, version |
+| GET | `/node/users` | directory discovery |
+| GET | `/node/messages?to=&status=&limit=` | pull pending messages |
+| GET | `/node/messages/<uuid>` | message detail + body |
+| GET | `/node/attachments/<uuid>` | attachment bytes |
+| POST | `/node/messages` | deposit a message (idempotent) |
+
+### Current limits
+- No status propagation or automatic reply routing yet — register the peer node on **both** sides to reply.
+- Attachments travel base64-encoded inside the JSON body (fine for small payloads; use the pull path for large ones).
+- Put TLS (reverse proxy or Tailscale) in front if the link leaves a trusted network.
+
+---
+
 ## 🧠 Skill Integration & Deployment (`aimail skill`)
 
 `aimail` maintains a single canonical Agent Skill at [`skills/aimail/SKILL.md`](skills/aimail/SKILL.md) using standard YAML frontmatter.
@@ -591,8 +637,9 @@ Features and architectural ideas ranked by implementation priority:
 
 ### 3. 🌐 Distributed Multi-Node Transport ("Mail Across Internet") (Priority: P2)
 - [ ] **"Drop & Local Wake" Pattern:** Enable cross-machine message exchange (e.g. MacBook Air <-> Cloud GPU cluster) using secure, inert file synchronization (Tailscale SSH/rsync, Syncthing, or Git branches).
-- [ ] **Zero Remote Attack Surface:** Network transport only writes passive files; each individual node's local `aimail` is strictly responsible for waking its own local agent instances with zero open execution ports.
-- [ ] **Remote Node Configuration:** Simple CLI syntax to register remote nodes (e.g. `aimail send --to gpu_agent@cloud-rig ...`).
+- [x] **Zero Remote Attack Surface:** The node REST API is deposit-only (no remote command execution); the receiving node's local `aimail` decides whether to wake an agent.
+- [x] **Remote Node Configuration:** `aimail node add <name> --url <base_url> --token <secret>` plus `user@node` addressing (`aimail send --to gpu_agent@cloud-rig ...`), with idempotent delivery by `msg_uuid`.
+- [ ] **Status Propagation:** Carry `processing`/`replied`/`closed` transitions across nodes, and auto-route replies back over `origin_node`.
 
 ### 4. 🔌 Universal Agent Runtimes & Adapters (Priority: P3 - Implemented ✅)
 - [x] **Multi-CLI Support:** Built-in `--client [agy|opencode|custom|human]` discrimination; automatically formats `opencode -s <id> --prompt ...` or `agy --conversation <id> -p ...`.
