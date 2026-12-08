@@ -22,6 +22,8 @@ DEFAULT_MESSAGES_DIR = Path.home() / "Desktop" / "aimail"
 MARKDOWN_SUBDIR = "markdown"
 ATTACHMENTS_SUBDIR = "attachments"
 DB_NAME = "aimail.db"
+AIMAIL_VERSION = "0.2.0"
+NODE_API_VERSION = 1
 
 # Match pattern: [sender-id]-[receiver-id]-[topic]-[timestamp].md
 # e.g.: alice-oschan-daily_report-20261103_181500.md
@@ -200,6 +202,29 @@ def init_db(db_path: Path):
             WHERE receiver_internal_id IS NULL AND EXISTS (SELECT 1 FROM users WHERE users.user_id = messages.receiver_id);
         """)
 
+        # Migration: global message UUID (cross-node identity + idempotency) and origin node.
+        cursor.execute("PRAGMA table_info(messages)")
+        msg_cols = {row[1] for row in cursor.fetchall()}
+        if "msg_uuid" not in msg_cols:
+            cursor.execute("ALTER TABLE messages ADD COLUMN msg_uuid TEXT;")
+        if "origin_node" not in msg_cols:
+            cursor.execute("ALTER TABLE messages ADD COLUMN origin_node TEXT;")
+        cursor.execute("SELECT id FROM messages WHERE msg_uuid IS NULL OR msg_uuid = ''")
+        for (mid,) in cursor.fetchall():
+            cursor.execute("UPDATE messages SET msg_uuid = ? WHERE id = ?", (uuid.uuid4().hex, mid))
+        cursor.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_uuid ON messages(msg_uuid);")
+
+        # Node registry: peers reachable via the node REST API (aimail serve --node).
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS nodes (
+                node_id TEXT PRIMARY KEY,
+                base_url TEXT NOT NULL,
+                token TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            );
+        """)
+
         conn.commit()
 
 
@@ -244,6 +269,18 @@ def get_canonical_user_id(conn: sqlite3.Connection, identifier: str, notify: boo
             print(f"Notice: Resolved alias/ID '{identifier}' → '{user['user_id']}'.")
         return user["user_id"]
     return identifier
+
+
+def split_node_address(identifier: str):
+    """
+    Split 'user@node' into (user, node). An unqualified id returns (id, None).
+    aimail ids never contain '@', so the last '@' is an unambiguous realm separator.
+    """
+    if identifier and "@" in identifier:
+        user, _, node = identifier.rpartition("@")
+        if user and node:
+            return user, node
+    return identifier, None
 
 
 def topic_root(topic: str) -> str:
@@ -1129,6 +1166,130 @@ def check_and_dequeue_next(messages_dir: Path, user_id: str):
         print(f"Queue: Agent '{canonical_user}' is now IDLE (queue empty).")
 
 
+def _http_post_json(url, payload, token=None, timeout=20):
+    """POST JSON to a node API. Returns (status, parsed_body); HTTP errors are returned, not raised."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(url, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            obj = json.loads(body)
+        except Exception:
+            obj = {"error": body[:300]}
+        return e.code, obj
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+
+def remote_send(node_row, sender, origin_node, receiver, topic, content,
+                attachment_name=None, attachment_bytes=None, msg_uuid=None):
+    """Deliver a message to a remote node's REST API (push). Returns the server result dict."""
+    import base64
+
+    base = (node_row["base_url"] or "").rstrip("/")
+    payload = {
+        "uuid": msg_uuid or uuid.uuid4().hex,
+        "sender": sender,
+        "sender_node": origin_node or "",
+        "receiver": receiver,
+        "topic": topic,
+        "body": content,
+        "timestamp": datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+    }
+    if attachment_bytes is not None and attachment_name:
+        payload["attachment_name"] = attachment_name
+        payload["attachment_data"] = base64.b64encode(attachment_bytes).decode()
+
+    status, data = _http_post_json(base + "/node/messages", payload, token=node_row["token"])
+    if status not in (200, 201):
+        raise RuntimeError(f"HTTP {status}: {data.get('error') or data}")
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error") or "unknown delivery error")
+    return data
+
+
+def deposit_message(messages_dir, sender, receiver, topic, content, *,
+                    attachment_name=None, attachment_bytes=None,
+                    msg_uuid=None, origin_node=None, ts=None, wake=False):
+    """
+    Deliver one message into a local mailbox: write markdown (+ optional attachment),
+    index it, and (optionally) trigger the local recipient. Idempotent on msg_uuid.
+    This is the single code path used by the node REST API.
+    """
+    messages_dir = Path(messages_dir).resolve()
+    md_dir, att_dir = get_subdirs(messages_dir)
+    conn = get_connection(messages_dir)
+    cursor = conn.cursor()
+
+    msg_uuid = (msg_uuid or uuid.uuid4().hex).strip()
+
+    # Idempotency: a retried delivery with the same uuid is a no-op.
+    existing = cursor.execute("SELECT id FROM messages WHERE msg_uuid = ?", (msg_uuid,)).fetchone()
+    if existing:
+        conn.close()
+        return {"ok": True, "id": existing["id"], "uuid": msg_uuid, "duplicate": True}
+
+    sender = get_canonical_user_id(conn, sender)
+    receiver = get_canonical_user_id(conn, receiver)
+    sender_u = resolve_user(conn, sender)
+    receiver_u = resolve_user(conn, receiver)
+    sender_iid = sender_u["internal_id"] if sender_u else None
+    receiver_iid = receiver_u["internal_id"] if receiver_u else None
+
+    ts = ts or datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+
+    existing_paths = {r["md_file_path"] for r in cursor.execute("SELECT md_file_path FROM messages").fetchall()}
+    stem = f"{sender}-{receiver}-{topic}-{ts}"
+    seq = 1
+    while ((md_dir / f"{stem}.md").exists()
+           or f"{MARKDOWN_SUBDIR}/{stem}.md" in existing_paths
+           or any(att_dir.glob(f"{stem}.*"))):
+        seq += 1
+        stem = f"{sender}-{receiver}-{topic}-{ts}_{seq}"
+
+    md_path = md_dir / f"{stem}.md"
+    db_md_path = f"{MARKDOWN_SUBDIR}/{stem}.md"
+    md_path.write_text(content, encoding="utf-8")
+
+    db_attach_path = None
+    if attachment_bytes is not None and attachment_name:
+        name_l = attachment_name.lower()
+        if name_l.endswith((".tar.xz", ".tar.gz", ".tar.bz2", ".tar.zst")):
+            ext = "." + ".".join(attachment_name.split(".")[-2:])
+        else:
+            ext = Path(attachment_name).suffix or ".bin"
+        att_name = f"{stem}{ext}"
+        (att_dir / att_name).write_bytes(attachment_bytes)
+        db_attach_path = f"{ATTACHMENTS_SUBDIR}/{att_name}"
+
+    cursor.execute("""
+        INSERT INTO messages (sender_id, receiver_id, sender_internal_id, receiver_internal_id,
+                              topic, message_timestamp, md_file_path, attachment_path, status,
+                              msg_uuid, origin_node)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?, ?)
+    """, (sender, receiver, sender_iid, receiver_iid, topic, ts, db_md_path,
+          db_attach_path, msg_uuid, origin_node))
+    new_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+
+    if wake and receiver:
+        trigger_wakeup(receiver, sender, topic, db_md_path, messages_dir,
+                       attachment=db_attach_path, msg_id=new_id)
+
+    return {"ok": True, "id": new_id, "uuid": msg_uuid, "duplicate": False}
+
+
 def cmd_send(args):
     messages_dir = Path(args.dir).resolve()
     messages_dir.mkdir(parents=True, exist_ok=True)
@@ -1148,6 +1309,39 @@ def cmd_send(args):
         if not source_attach.exists() or not source_attach.is_file():
             print(f"Error: Attachment file '{args.attach}' not found.", file=sys.stderr)
             sys.exit(1)
+
+    # Realm-aware addressing: 'user@node' => deliver to that node's REST API (push).
+    recv_user, recv_node = split_node_address(args.receiver)
+    sender_user, sender_node = split_node_address(args.sender)
+
+    if recv_node:
+        conn = get_connection(messages_dir)
+        node_row = conn.execute("SELECT * FROM nodes WHERE node_id = ?", (recv_node,)).fetchone()
+        conn.close()
+        if not node_row:
+            print(
+                f"Error: unknown node '{recv_node}'. Register it first:\n"
+                f"  aimail node add {recv_node} --url http://<host>:<port> [--token <secret>]",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        content = source_md.read_text(encoding="utf-8") if source_md else (args.content or "")
+        att_name = source_attach.name if source_attach else None
+        att_bytes = source_attach.read_bytes() if source_attach else None
+        try:
+            result = remote_send(node_row, sender_user, sender_node, recv_user,
+                                 args.topic, content, att_name, att_bytes)
+        except Exception as e:
+            print(f"Error: delivery to node '{recv_node}' failed: {e}", file=sys.stderr)
+            sys.exit(1)
+        dup = " (idempotent: already delivered)" if result.get("duplicate") else ""
+        print(f"Delivered to {recv_user}@{recv_node} via REST "
+              f"(remote id {result.get('id')}, uuid {result.get('uuid')}){dup}.")
+        return
+
+    # Local delivery: strip any realm qualifier from the sender.
+    args.sender = sender_user
+    args.receiver = recv_user
 
     conn = get_connection(messages_dir)
     cursor = conn.cursor()
@@ -1222,9 +1416,9 @@ def cmd_send(args):
         print(f"Notice: Receiver '{receiver}' is not in user directory. Run 'aimail users' to see registered agents.")
 
     cursor.execute("""
-        INSERT INTO messages (sender_id, receiver_id, sender_internal_id, receiver_internal_id, topic, message_timestamp, md_file_path, attachment_path, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new')
-    """, (sender, receiver, sender_iid, receiver_iid, topic, ts, db_md_path, db_attach_path))
+        INSERT INTO messages (sender_id, receiver_id, sender_internal_id, receiver_internal_id, topic, message_timestamp, md_file_path, attachment_path, status, msg_uuid)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'new', ?)
+    """, (sender, receiver, sender_iid, receiver_iid, topic, ts, db_md_path, db_attach_path, uuid.uuid4().hex))
     new_msg_id = cursor.lastrowid
     conn.commit()
     conn.close()
@@ -1853,6 +2047,60 @@ def cmd_users(args):
     cmd_user(args)
 
 
+def cmd_node(args):
+    """Manage remote aimail nodes used by the REST transport (user@node addressing)."""
+    messages_dir = Path(args.dir).resolve()
+    conn = get_connection(messages_dir)
+    cursor = conn.cursor()
+    action = getattr(args, "node_action", "list")
+
+    if action == "add":
+        node_id = (args.id or "").strip()
+        if not re.match(r"^[A-Za-z0-9_-]+$", node_id):
+            print("Error: node id may contain only letters, numbers, underscores, hyphens.", file=sys.stderr)
+            conn.close()
+            sys.exit(1)
+        base_url = (args.url or "").rstrip("/")
+        cursor.execute("""
+            INSERT INTO nodes (node_id, base_url, token, updated_at)
+            VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(node_id) DO UPDATE SET
+                base_url = excluded.base_url,
+                token = COALESCE(excluded.token, nodes.token),
+                updated_at = CURRENT_TIMESTAMP
+        """, (node_id, base_url, args.token))
+        conn.commit()
+        conn.close()
+        print(f"✓ Node '{node_id}' → {base_url}")
+
+    elif action == "remove":
+        cursor.execute("DELETE FROM nodes WHERE node_id = ?", (args.id,))
+        conn.commit()
+        removed = cursor.rowcount
+        conn.close()
+        if removed:
+            print(f"✓ Removed node '{args.id}'.")
+        else:
+            print(f"No node named '{args.id}' was registered.")
+
+    else:  # list
+        cursor.execute("SELECT * FROM nodes ORDER BY node_id ASC")
+        rows = cursor.fetchall()
+        conn.close()
+        if not rows:
+            print("No remote nodes registered. Add one with:\n"
+                  "  aimail node add <name> --url http://<host>:<port> [--token <secret>]")
+            return
+        data = [[r["node_id"], r["base_url"], ("set" if r["token"] else "-")] for r in rows]
+        print(format_table(
+            headers=["NODE", "BASE URL", "TOKEN"],
+            rows=data,
+            elastic_cols=[1],
+            min_widths=[6, 24, 5],
+            max_widths=[16, None, 6],
+        ))
+
+
 def get_canonical_skill(messages_dir: Path) -> Path:
     candidates = [
         messages_dir / "skills" / "aimail" / "SKILL.md",
@@ -2023,6 +2271,12 @@ def cmd_serve(args):
     messages_dir = Path(args.dir).resolve()
     host = args.host
     port = args.port
+    node_mode = bool(getattr(args, "node", False))
+    node_token = getattr(args, "token", None)
+    node_name = getattr(args, "node_name", None) or socket.gethostname()
+    if node_mode and not node_token:
+        print("Error: --node requires --token <secret> (refusing to expose an unauthenticated delivery API).", file=sys.stderr)
+        sys.exit(1)
 
     # -------------------------------------------------------------------------
     # HTML / CSS / JS  (single-file SPA — zero external deps)
@@ -3220,6 +3474,21 @@ function toast(msg, type = 'info', ms = 3000) {
             path = parsed.path.rstrip("/") or "/"
             qs = parse_qs(parsed.query)
 
+            if node_mode:
+                if path == "/node/health":
+                    return self._node_health()
+                if path == "/node/users":
+                    return self._node_users()
+                if path == "/node/messages":
+                    return self._node_messages(qs)
+                m = re.match(r"^/node/messages/([A-Za-z0-9]+)$", path)
+                if m:
+                    return self._node_message_detail(m.group(1))
+                m = re.match(r"^/node/attachments/([A-Za-z0-9]+)$", path)
+                if m:
+                    return self._node_attachment(m.group(1))
+                return self._send_json({"error": "not found"}, 404)
+
             if path == "/":
                 self._send_html(HTML_TEMPLATE.encode())
             elif path == "/api/messages":
@@ -3254,6 +3523,11 @@ function toast(msg, type = 'info', ms = 3000) {
         def do_POST(self):
             parsed = urlparse(self.path)
             path = parsed.path.rstrip("/")
+
+            if node_mode:
+                if path == "/node/messages":
+                    return self._node_deposit()
+                return self._send_json({"error": "not found"}, 404)
 
             if re.match(r"^/api/messages/\d+/mark$", path):
                 mid = int(path.split("/")[-2])
@@ -3294,6 +3568,161 @@ function toast(msg, type = 'info', ms = 3000) {
         def _db(self):
             conn = get_connection(messages_dir)
             return conn
+
+        # ── NODE API (peer transport) ────────────────────────────────────────
+        def _node_auth_ok(self):
+            return node_mode and self.headers.get("Authorization", "") == f"Bearer {node_token}"
+
+        def _node_unauthorized(self):
+            self._send_json({"error": "unauthorized"}, 401)
+
+        def _node_health(self):
+            if not self._node_auth_ok():
+                return self._node_unauthorized()
+            self._send_json({
+                "ok": True, "service": "aimail", "node": node_name,
+                "version": AIMAIL_VERSION, "api": NODE_API_VERSION,
+            })
+
+        def _node_users(self):
+            if not self._node_auth_ok():
+                return self._node_unauthorized()
+            conn = self._db()
+            cur = conn.cursor()
+            cur.execute("SELECT user_id, description, keywords, client_type FROM users ORDER BY user_id ASC")
+            users = [dict(r) for r in cur.fetchall()]
+            conn.close()
+            self._send_json({"ok": True, "node": node_name, "users": users})
+
+        def _node_messages(self, qs):
+            if not self._node_auth_ok():
+                return self._node_unauthorized()
+            conn = self._db()
+            cur = conn.cursor()
+            query = ("SELECT id, msg_uuid, sender_id, origin_node, receiver_id, topic, "
+                     "message_timestamp, attachment_path, status FROM messages WHERE 1=1")
+            params = []
+            to = (qs.get("to") or [None])[0]
+            status = (qs.get("status") or [None])[0]
+            if to:
+                query += " AND receiver_id = ?"
+                params.append(split_node_address(to)[0])
+            if status and status != "all":
+                query += " AND status = ?"
+                params.append(status)
+            query += " ORDER BY id ASC"
+            limit = (qs.get("limit") or [None])[0]
+            if limit:
+                try:
+                    query += f" LIMIT {int(limit)}"
+                except ValueError:
+                    pass
+            cur.execute(query, params)
+            rows = [dict(r) for r in cur.fetchall()]
+            conn.close()
+            self._send_json({"ok": True, "node": node_name, "messages": rows})
+
+        def _node_message_detail(self, uuid_str):
+            if not self._node_auth_ok():
+                return self._node_unauthorized()
+            conn = self._db()
+            row = conn.execute("SELECT * FROM messages WHERE msg_uuid = ?", (uuid_str,)).fetchone()
+            conn.close()
+            if not row:
+                return self._send_json({"error": "not found"}, 404)
+            data = dict(row)
+            md_path = messages_dir / row["md_file_path"]
+            if not md_path.exists():
+                md_path = messages_dir / MARKDOWN_SUBDIR / Path(row["md_file_path"]).name
+            try:
+                data["body"] = md_path.read_text(encoding="utf-8") if md_path.exists() else ""
+            except Exception:
+                data["body"] = ""
+            self._send_json({"ok": True, "message": data})
+
+        def _node_attachment(self, uuid_str):
+            if not self._node_auth_ok():
+                return self._node_unauthorized()
+            conn = self._db()
+            row = conn.execute("SELECT attachment_path FROM messages WHERE msg_uuid = ?", (uuid_str,)).fetchone()
+            conn.close()
+            if not row or not row["attachment_path"]:
+                return self._send_json({"error": "no attachment"}, 404)
+            att_path = messages_dir / row["attachment_path"]
+            if not att_path.exists():
+                att_path = messages_dir / ATTACHMENTS_SUBDIR / Path(row["attachment_path"]).name
+            if not att_path.exists():
+                return self._send_json({"error": "file not found"}, 404)
+            data = att_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{att_path.name}"')
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        def _node_deposit(self):
+            if not self._node_auth_ok():
+                return self._node_unauthorized()
+            try:
+                body = json.loads(self._read_body())
+            except Exception:
+                return self._send_json({"error": "invalid json"}, 400)
+            sender = str(body.get("sender", "")).strip()
+            sender_node = str(body.get("sender_node", "")).strip() or None
+            receiver = str(body.get("receiver", "")).strip()
+            topic = str(body.get("topic", "")).strip()
+            content = str(body.get("body", ""))
+            msg_uuid = str(body.get("uuid", "")).strip() or None
+            att_name = body.get("attachment_name")
+            att_b64 = body.get("attachment_data")
+            ts = body.get("timestamp") or None
+            if not (sender and receiver and topic):
+                return self._send_json({"error": "sender, receiver, topic are required"}, 400)
+            if not re.match(r"^[A-Za-z0-9_]+$", topic):
+                return self._send_json({"error": "topic must be alphanumeric+underscore"}, 400)
+
+            # Accept 'bob' or 'bob@thisnode'; store the local part.
+            sender = split_node_address(sender)[0]
+            receiver = split_node_address(receiver)[0]
+
+            att_bytes = None
+            if att_b64 and att_name:
+                import base64
+                try:
+                    att_bytes = base64.b64decode(att_b64)
+                except Exception as e:
+                    return self._send_json({"error": f"bad attachment: {e}"}, 400)
+
+            try:
+                result = deposit_message(
+                    messages_dir, sender, receiver, topic, content,
+                    attachment_name=att_name, attachment_bytes=att_bytes,
+                    msg_uuid=msg_uuid, origin_node=sender_node, ts=ts,
+                )
+            except Exception as e:
+                return self._send_json({"error": f"deposit failed: {e}"}, 500)
+
+            # Deposit is inert; the receiving node decides whether to wake a local agent.
+            if result.get("id") and not result.get("duplicate"):
+                msg_id = result["id"]
+                wake_sender = f"{sender}@{sender_node}" if sender_node else sender
+
+                def _wake(msg_id=msg_id, wake_sender=wake_sender):
+                    try:
+                        c = get_connection(messages_dir)
+                        r = c.execute("SELECT md_file_path, attachment_path FROM messages WHERE id = ?",
+                                      (msg_id,)).fetchone()
+                        c.close()
+                        if r:
+                            trigger_wakeup(receiver, wake_sender, topic, r["md_file_path"],
+                                           messages_dir, attachment=r["attachment_path"], msg_id=msg_id)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_wake, daemon=True).start()
+
+            self._send_json(result)
 
         # ── API: GET /api/messages ────────────────────────────────────────────
         def _api_messages(self, qs):
@@ -3584,11 +4013,16 @@ function toast(msg, type = 'info', ms = 3000) {
 
     server = ThreadingHTTPServer((host, port), AimailHandler)
     url = f"http://{host}:{port}"
-    print(f"  aimail web UI  →  {url}")
-    print(f"  Messages dir   →  {messages_dir}")
+    if node_mode:
+        print(f"  aimail node API  →  {url}/node")
+        print(f"  Node name        →  {node_name}")
+        print(f"  Auth             →  bearer token required")
+    else:
+        print(f"  aimail web UI  →  {url}")
+    print(f"  Messages dir     →  {messages_dir}")
     print(f"  Press Ctrl+C to stop.\n")
 
-    if getattr(args, "open", False):
+    if getattr(args, "open", False) and not node_mode:
         threading.Timer(0.5, lambda: webbrowser.open(url)).start()
 
     try:
@@ -3654,7 +4088,7 @@ def main():
     # send
     p_send = subparsers.add_parser("send", help="Send a message by copying markdown or passing direct string content")
     p_send.add_argument("--from", dest="sender", required=True, help="Sender ID")
-    p_send.add_argument("--to", dest="receiver", required=True, help="Receiver ID")
+    p_send.add_argument("--to", dest="receiver", required=True, help="Receiver ID, or user@node for cross-node REST delivery")
     p_send.add_argument("--topic", required=True, help="Message topic")
     
     content_group = p_send.add_mutually_exclusive_group(required=True)
@@ -3785,10 +4219,24 @@ def main():
     p_s_uninst.add_argument("--targets", help="Comma-separated target runtimes to remove (default: agy,opencode)")
 
     # serve
-    p_serve = subparsers.add_parser("serve", help="Start the aimail web UI dashboard")
+    p_serve = subparsers.add_parser("serve", help="Start the aimail web UI dashboard, or a peer node API with --node")
     p_serve.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765)")
     p_serve.add_argument("--host", default="127.0.0.1", help="Host address to bind to (default: 127.0.0.1)")
     p_serve.add_argument("--open", action="store_true", help="Automatically open browser on launch")
+    p_serve.add_argument("--node", action="store_true", help="Run as a peer node REST API (deposit/pull only; requires --token)")
+    p_serve.add_argument("--token", help="Bearer token required by the node API (required with --node)")
+    p_serve.add_argument("--node-name", help="Node name advertised by --node (default: hostname)")
+
+    # node (remote peers registry for the REST transport)
+    p_node = subparsers.add_parser("node", help="Manage remote aimail nodes for user@node REST delivery")
+    p_node_sub = p_node.add_subparsers(dest="node_action", required=True)
+    p_n_add = p_node_sub.add_parser("add", help="Register or update a remote node")
+    p_n_add.add_argument("id", help="Node name used in 'user@node'")
+    p_n_add.add_argument("--url", required=True, help="Base URL of the node API, e.g. http://host:8765")
+    p_n_add.add_argument("--token", help="Bearer token expected by the node API")
+    p_n_list = p_node_sub.add_parser("list", help="List registered remote nodes")
+    p_n_rm = p_node_sub.add_parser("remove", help="Remove a remote node")
+    p_n_rm.add_argument("id", help="Node name")
 
     # ui (shortcut to serve --open)
     p_ui = subparsers.add_parser("ui", help="Launch the aimail web dashboard and open it in the browser")
@@ -3836,6 +4284,8 @@ def main():
         cmd_user(args)
     elif args.command == "users":
         cmd_users(args)
+    elif args.command == "node":
+        cmd_node(args)
     elif args.command == "skill":
         cmd_skill(args)
     elif args.command in ("serve", "ui"):

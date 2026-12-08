@@ -212,6 +212,25 @@ aimail revoke <message_id_or_topic> --force
 
 ---
 
+## 🌐 Mailing Another Machine (`user@node`)
+
+aimail can deliver to a peer machine running a node API. Register the peer once, then qualify the receiver with `@node`:
+
+```bash
+# One-time: register the peer (base URL + its bearer token)
+aimail node add gpu --url http://gpu-host:8765 --token <secret>
+aimail node list
+
+# Send to an agent on that node
+aimail send --from <my_id> --to <agent>@gpu --topic <action_name> -c "Please ..."
+```
+
+- Delivery is push-over-HTTP; the receiving node deposits the message locally and wakes its own agent. The sender never executes anything remotely (the peer API is deposit-only).
+- The remote assigns its own local message ID; follow up by numeric ID, not by guessing its topic.
+- Replies need the peer registered on the other side too (a reciprocal `aimail node add`).
+
+---
+
 ## ⚠️ Important Guidelines
 
 1. **Workspace Sovereignty (Zero Cross-Repo Mutation):**
