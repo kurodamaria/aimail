@@ -121,6 +121,25 @@ class TestPiStaticConfig(unittest.TestCase):
         # Windows cmd.exe has no exec builtin: no prefix
         self.assertEqual(f("pi -p x", is_windows=True), "pi -p x")
 
+    def test_inspect_launch_command_windows_uses_shell_string(self):
+        f = self.m.inspect_launch_command
+        posix = f(["pi", "--session", "sess-1"], is_windows=False)
+        self.assertEqual(posix, ["pi", "--session", "sess-1"])
+        win = f(["pi", "--session", "sess-1"], is_windows=True)
+        self.assertIsInstance(win, str)
+        self.assertIn("--session", win)
+
+    def test_get_local_node_name_env_override(self):
+        old = os.environ.get("AIMAIL_NODE_NAME")
+        os.environ["AIMAIL_NODE_NAME"] = "mybox"
+        try:
+            self.assertEqual(self.m.get_local_node_name("/nonexistent-dir"), "mybox")
+        finally:
+            if old is None:
+                os.environ.pop("AIMAIL_NODE_NAME", None)
+            else:
+                os.environ["AIMAIL_NODE_NAME"] = old
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

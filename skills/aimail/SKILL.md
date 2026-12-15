@@ -238,7 +238,7 @@ aimail send --from <my_id> --to <agent>@gpu --topic <action_name> -c "Please ...
 
 - Delivery is push-over-HTTP; the receiving node deposits the message locally and wakes its own agent. The sender never executes anything remotely (the peer API is deposit-only).
 - The remote assigns its own local message ID; follow up by numeric ID, not by guessing its topic.
-- Replies need the peer registered on the other side too (a reciprocal `aimail node add`).
+- Replies route back automatically when the message carries an `origin_node` (`aimail reply <id>` sends to `sender@origin_node`); register the peer (`aimail node add`) so that route exists. Outbound sends pick up your local node name from `aimail serve --node --node-name` (or `AIMAIL_NODE_NAME`), or from a qualified `--from you@node`.
 - A peer must be listening on a reachable address (`aimail serve --node --host …`); the default `--host 127.0.0.1` rejects remote connections.
 
 ---
