@@ -10,6 +10,7 @@ Run:
 """
 
 import json
+import os
 import socket
 import subprocess
 import sys
@@ -196,6 +197,19 @@ class TestNodeTransport(unittest.TestCase):
         rc, out, err = self.cli(self.client_dir, "node", "users", "gpu")
         self.assertEqual(rc, 0, err)
         self.assertIn("bob", out)
+
+    def test_node_client_bypasses_proxy_env(self):
+        env = os.environ.copy()
+        env["HTTP_PROXY"] = env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        env["http_proxy"] = env["https_proxy"] = "http://127.0.0.1:1"
+        env.pop("NO_PROXY", None)
+        env.pop("no_proxy", None)
+        p = subprocess.run(
+            [sys.executable, str(AIMAIL), "--dir", str(self.client_dir), "node", "check", "gpu"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("reachable", p.stdout)
 
     def test_local_send_still_works(self):
         rc, out, err = self.cli(self.client_dir, "user", "register", "--id", "alice",

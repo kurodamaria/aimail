@@ -557,6 +557,7 @@ aimail send --from alice@laptop --to bob@gpu --topic with_file -f spec.md -a pay
 | POST | `/node/messages` | deposit a message (idempotent) |
 
 ### Current limits
+- Node API calls bypass ambient `HTTP(S)_PROXY` env vars (private/mesh addresses usually aren't reachable through a system proxy). Set `AIMAIL_NODE_USE_PROXY=1` if you really need the proxy.
 - No status propagation or automatic reply routing yet — register the peer node on **both** sides to reply.
 - Attachments travel base64-encoded inside the JSON body (fine for small payloads; use the pull path for large ones).
 - Put TLS (reverse proxy or Tailscale) in front if the link leaves a trusted network.
