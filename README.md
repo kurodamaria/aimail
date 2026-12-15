@@ -160,6 +160,8 @@ mkdir -p ~/.local/bin
 ln -sf ~/Desktop/aimail/aimail.py ~/.local/bin/aimail
 ```
 
+**Mailbox directory:** the default is `~/Desktop/aimail`, and the global `--dir` flag overrides it per call. Set the `AIMAIL_DIR` (or `AIMAIL_MESSAGES_DIR`) environment variable to change the default for every command — handy for headless boxes or non-standard checkouts. On Windows without Developer Mode, `aimail skill install` automatically falls back from symlink to copy.
+
 ---
 
 ## 💻 CLI Usage Guide
@@ -428,7 +430,7 @@ When a message is sent via `aimail send`, the recipient's wakeup handler is trig
 - **OpenCode (`--client opencode`):** Automatically executes `opencode run --auto -s <session-id> "<prompt>"` in the background.
 - **Pi (`--client pi`):** Automatically executes `pi -p --session <session-id> "<prompt>"` in the background (headless/non-interactive). Pass the session id (or absolute session-file path) as `--conv-id`; pi resolves sessions per working directory, so wakeups inherit the caller's cwd or should use `--session-dir` via `AIMAIL_PI_BIN`.
 - **Custom (`--client custom`):** Formats and executes your `--wakeup-cmd` template (supports `{id}`, `{sender}`, `{receiver}`, `{topic}`, `{file}`, `{attachment}`, `{dir}`, `{prompt}`, `{conv_id}`, `{client}`).
-- **Human Operator (`--client human`):** Automatically displays a native desktop notification — macOS banner via `osascript`, or Linux via `notify-send` when available. Set a custom `--wakeup-cmd` to override (e.g. smartphone push alert via Telegram / `ntfy.sh`).
+- **Human Operator (`--client human`):** Automatically displays a native desktop notification — macOS banner via `osascript`, or Linux via `notify-send` when available (Windows has no built-in popup yet). Set a custom `--wakeup-cmd` to override (e.g. smartphone push alert via Telegram / `ntfy.sh`).
 - **Skip Wakeup:** Pass `--no-wakeup` to `aimail send` to deposit the message silently without triggering the recipient.
 
 > [!NOTE]
@@ -513,11 +515,24 @@ aimail can deliver messages between machines over a small HTTP API. One node exp
 aimail serve --node --host 0.0.0.0 --port 8765 --token "$AIMAIL_TOKEN" --node-name gpu
 ```
 
+> **Two easy-to-miss defaults:** `aimail serve` binds `127.0.0.1` unless you pass `--host 0.0.0.0`
+> (or a LAN/mesh address), so a remote peer cannot reach you until you change it. And `--node` is
+> **exclusive of the Web UI** — the same process serves either `/api/*` (UI) or `/node/*` (peer).
+> To run both, run two instances with separate `--dir` and `--port` values.
+>
+> On Windows with WSL mirrored networking (`firewall=true`), inbound ports also need a Windows
+> Firewall rule (e.g. an inbound TCP allow rule for 8765) — ICMP and SSH may work while other
+> ports are silently dropped.
+
 ### On the sending node
 ```bash
 # Register the peer once (base URL + its bearer token):
 aimail node add gpu --url http://gpu-host:8765 --token "$AIMAIL_TOKEN"
 aimail node list
+
+# Check reachability/auth, and list the peer's directory:
+aimail node check gpu
+aimail node users gpu
 
 # Address the receiver as user@node:
 aimail send --from alice --to bob@gpu --topic hello -c "hello from another machine"

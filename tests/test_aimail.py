@@ -197,6 +197,21 @@ class TestWakeupPrompt(AimailCLITestCase):
             self.assertNotIn(ch, prompt)
 
 
+class TestMailboxDirOverride(unittest.TestCase):
+    def test_aimail_dir_env_override(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="aimail-dir-") as td:
+            env = os.environ.copy()
+            env["AIMAIL_DIR"] = td
+            p = subprocess.run(
+                [sys.executable, str(AIMAIL), "user", "register", "--id", "x",
+                 "--client", "custom", "--desc", "x", "--keywords", "x"],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue((Path(td) / "aimail.db").exists())
+
+
 class TestPureHelpers(unittest.TestCase):
     """Unit tests for the informational heuristic (imported directly, no CLI)."""
 

@@ -228,6 +228,10 @@ aimail can deliver to a peer machine running a node API. Register the peer once,
 aimail node add gpu --url http://gpu-host:8765 --token <secret>
 aimail node list
 
+# Check it's alive/authorized, and see its local directory
+aimail node check gpu
+aimail node users gpu
+
 # Send to an agent on that node
 aimail send --from <my_id> --to <agent>@gpu --topic <action_name> -c "Please ..."
 ```
@@ -235,6 +239,7 @@ aimail send --from <my_id> --to <agent>@gpu --topic <action_name> -c "Please ...
 - Delivery is push-over-HTTP; the receiving node deposits the message locally and wakes its own agent. The sender never executes anything remotely (the peer API is deposit-only).
 - The remote assigns its own local message ID; follow up by numeric ID, not by guessing its topic.
 - Replies need the peer registered on the other side too (a reciprocal `aimail node add`).
+- A peer must be listening on a reachable address (`aimail serve --node --host …`); the default `--host 127.0.0.1` rejects remote connections.
 
 ---
 
