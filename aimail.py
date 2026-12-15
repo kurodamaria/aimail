@@ -1191,6 +1191,19 @@ def check_and_dequeue_next(messages_dir: Path, user_id: str):
         print(f"Queue: Agent '{canonical_user}' is now IDLE (queue empty).")
 
 
+def _node_urlopen(req, timeout):
+    """
+    Open a node-API request WITHOUT ambient HTTP(S)_PROXY env vars.
+    Node peers live on LAN/mesh/tailnet, which typical system proxies cannot reach (and return
+    502). Set AIMAIL_NODE_USE_PROXY=1 to opt back into environment proxy behaviour.
+    """
+    import urllib.request
+    if os.environ.get("AIMAIL_NODE_USE_PROXY", "").strip().lower() in ("1", "true", "yes"):
+        return urllib.request.urlopen(req, timeout=timeout)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def _http_post_json(url, payload, token=None, timeout=20):
     """POST JSON to a node API. Returns (status, parsed_body); HTTP errors are returned, not raised."""
     import json
@@ -1203,7 +1216,7 @@ def _http_post_json(url, payload, token=None, timeout=20):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _node_urlopen(req, timeout) as resp:
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
@@ -1226,7 +1239,7 @@ def _http_get_json(url, token=None, timeout=10):
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _node_urlopen(req, timeout) as resp:
             return resp.status, json.loads(resp.read().decode() or "{}")
     except urllib.error.HTTPError as e:
         body = e.read().decode(errors="replace")
@@ -2171,6 +2184,7 @@ def cmd_node(args):
             return
 
         if action == "check":
+            failed = False
             for r in rows:
                 base = (r["base_url"] or "").rstrip("/")
                 status, data = _http_get_json(base + "/node/health", token=r["token"], timeout=5)
@@ -2178,16 +2192,22 @@ def cmd_node(args):
                     print(f"✓ {r['node_id']}: reachable — node={data.get('node')} "
                           f"version={data.get('version')} api={data.get('api')} ({base})")
                 elif status == 401:
+                    failed = True
                     print(f"✗ {r['node_id']}: reached {base} but token was rejected (401). Check --token.",
                           file=sys.stderr)
                 elif status == 0:
+                    failed = True
                     print(f"✗ {r['node_id']}: unreachable ({base}): {data.get('error')}", file=sys.stderr)
                 elif status == 404:
+                    failed = True
                     print(f"✗ {r['node_id']}: {base} responded 404 — is that URL a node API (started with --node)?",
                           file=sys.stderr)
                 else:
+                    failed = True
                     print(f"✗ {r['node_id']}: HTTP {status} from {base}: {data.get('error') or data}",
                           file=sys.stderr)
+            if failed:
+                sys.exit(1)
             return
 
         # action == "users": query each peer's /node/users
