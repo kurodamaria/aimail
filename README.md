@@ -543,7 +543,7 @@ aimail send --from alice@laptop --to bob@gpu --topic with_file -f spec.md -a pay
 - **Push delivery:** the sender POSTs the message; the receiving node writes it into its own mailbox, indexes it, and decides *locally* whether to wake an agent.
 - **Local wake stays local:** a peer request is inert — it can only **deposit**, never run arbitrary commands. The receiving node's own `trigger_wakeup` handles attention.
 - **Idempotent:** every message carries a global `msg_uuid`; retrying a delivery with the same uuid is a no-op.
-- **Origin tracked:** a qualified sender (`alice@laptop`) records `origin_node = laptop`, so replies can be routed later.
+- **Origin tracked & reply routing:** outbound sends advertise a sender node — taken from `--from user@node`, or else the local node name (remembered from `aimail serve --node --node-name`, or `AIMAIL_NODE_NAME`). The receiver stores that as `origin_node`, and `aimail reply <id>` routes the reply back to `sender@origin_node` automatically when it is set.
 - **Authenticated:** bearer token. `--node` refuses to start without `--token`.
 
 ### Node API
@@ -557,8 +557,9 @@ aimail send --from alice@laptop --to bob@gpu --topic with_file -f spec.md -a pay
 | POST | `/node/messages` | deposit a message (idempotent) |
 
 ### Current limits
+- Outbound remote sends are not recorded in the local mailbox yet (no `sent`/outbox copy); the message lives on the receiving node.
 - Node API calls bypass ambient `HTTP(S)_PROXY` env vars (private/mesh addresses usually aren't reachable through a system proxy). Set `AIMAIL_NODE_USE_PROXY=1` to opt back into the environment proxy — `NO_PROXY` is still honoured.
-- No status propagation or automatic reply routing yet — register the peer node on **both** sides to reply.
+- No status propagation yet — `processing`/`replied`/`closed` transitions are local to the node handling the message.
 - Attachments travel base64-encoded inside the JSON body (fine for small payloads; use the pull path for large ones).
 - Put TLS (reverse proxy or Tailscale) in front if the link leaves a trusted network.
 - Concurrent processes sharing one mailbox dir (e.g. WebUI + node API) are safe: aimail opens SQLite in WAL mode with a 5s busy timeout.

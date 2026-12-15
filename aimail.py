@@ -75,8 +75,12 @@ def init_db(db_path: Path):
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with sqlite3.connect(db_path) as conn:
         cursor = conn.cursor()
-        # WAL lets concurrent readers/writers (WebUI + node API) share one mailbox DB.
-        cursor.execute("PRAGMA journal_mode=WAL;")
+        try:
+            mode = cursor.execute("PRAGMA journal_mode=WAL;").fetchone()[0]
+            if str(mode).lower() != "wal":
+                print(f"warning: could not enable WAL (journal_mode={mode})", file=sys.stderr)
+        except Exception as e:
+            print(f"warning: could not enable WAL: {e}", file=sys.stderr)
         cursor.execute("""
             CREATE TABLE IF NOT EXISTS messages (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -229,6 +233,14 @@ def init_db(db_path: Path):
             );
         """)
 
+        # Small key/value metadata (e.g. the local node_name remembered from 'serve --node').
+        cursor.execute("""
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT
+            );
+        """)
+
         conn.commit()
 
 
@@ -287,6 +299,20 @@ def split_node_address(identifier: str):
         if user and node:
             return user, node
     return identifier, None
+
+
+def get_local_node_name(messages_dir):
+    """Local node name: AIMAIL_NODE_NAME env, else the name remembered by 'serve --node'."""
+    env = os.environ.get("AIMAIL_NODE_NAME", "").strip()
+    if env:
+        return env
+    try:
+        conn = get_connection(messages_dir)
+        row = conn.execute("SELECT value FROM meta WHERE key = 'node_name'").fetchone()
+        conn.close()
+        return (row["value"] if row else "") or ""
+    except Exception:
+        return ""
 
 
 def topic_root(topic: str) -> str:
@@ -1010,6 +1036,20 @@ def build_detached_command(final_cmd: str, is_windows: bool = None) -> str:
     return f"exec {final_cmd}"
 
 
+def inspect_launch_command(cmd_args, is_windows: bool = None):
+    """
+    Build what gets passed to subprocess.run() for an interactive 'aimail inspect' launch.
+    On Windows, CLI shims like pi.cmd/pi.ps1 cannot be spawned directly via CreateProcess
+    (WinError 2), so return a list2cmdline string to be run with shell=True. POSIX returns
+    the argv list unchanged.
+    """
+    if is_windows is None:
+        is_windows = (os.name == "nt")
+    if is_windows:
+        return subprocess.list2cmdline(cmd_args)
+    return cmd_args
+
+
 def trigger_wakeup(receiver: str, sender: str, topic: str, file_path: str, messages_dir: Path, attachment: str = None, msg_id: int = None, force: bool = False):
     conn = get_connection(messages_dir)
     row = resolve_user(conn, receiver)
@@ -1393,8 +1433,9 @@ def cmd_send(args):
         content = source_md.read_text(encoding="utf-8") if source_md else (args.content or "")
         att_name = source_attach.name if source_attach else None
         att_bytes = source_attach.read_bytes() if source_attach else None
+        origin_name = sender_node or get_local_node_name(messages_dir)
         try:
-            result = remote_send(node_row, sender_user, sender_node, recv_user,
+            result = remote_send(node_row, sender_user, origin_name, recv_user,
                                  args.topic, content, att_name, att_bytes)
         except Exception as e:
             print(f"Error: delivery to node '{recv_node}' failed: {e}", file=sys.stderr)
@@ -1577,6 +1618,10 @@ def cmd_reply(args):
     original_sender = msg_row["sender_id"]
     original_receiver = msg_row["receiver_id"]
     original_topic = msg_row["topic"]
+    try:
+        origin_node = msg_row["origin_node"]
+    except Exception:
+        origin_node = None
 
     # Mark original message as replied
     cursor.execute("""
@@ -1590,7 +1635,8 @@ def cmd_reply(args):
 
     # Set up parameters for cmd_send
     args.sender = getattr(args, "sender", None) or original_receiver
-    args.receiver = original_sender
+    # If the incoming message originated on a peer node, reply back across the mesh.
+    args.receiver = f"{original_sender}@{origin_node}" if origin_node else original_sender
     if getattr(args, "topic", None):
         args.topic = args.topic
     elif original_topic.endswith("_reply"):
@@ -1794,6 +1840,13 @@ def cmd_inspect(args):
 
     print(f"Opening {client_type} session for agent '{user_id}' ({conv_id})...")
 
+    def _launch_inspect():
+        launch = inspect_launch_command(cmd_args)
+        if os.name == "nt":
+            subprocess.run(launch, shell=True)
+        else:
+            subprocess.run(launch)
+
     if getattr(args, "window", False):
         apple_script = f'tell application "Terminal" to do script "{display_cmd}"'
         try:
@@ -1801,10 +1854,10 @@ def cmd_inspect(args):
             print(f"✓ Launched {client_type} in a new Terminal window.")
         except Exception as e:
             print(f"Notice: Failed to spawn new window ({e}), launching in current terminal instead...", file=sys.stderr)
-            subprocess.run(cmd_args)
+            _launch_inspect()
     else:
         try:
-            subprocess.run(cmd_args)
+            _launch_inspect()
         except KeyboardInterrupt:
             pass
 
@@ -4171,6 +4224,20 @@ function toast(msg, type = 'info', ms = 3000) {
     # -------------------------------------------------------------------------
     # Ensure DB is initialised
     init_db(get_db_path(messages_dir))
+
+    # Remember this node's name so outbound sends can advertise their origin_node.
+    if node_mode:
+        try:
+            _meta_conn = get_connection(messages_dir)
+            _meta_conn.execute(
+                "INSERT INTO meta(key, value) VALUES('node_name', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (node_name,),
+            )
+            _meta_conn.commit()
+            _meta_conn.close()
+        except Exception:
+            pass
 
     # Check port availability
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:

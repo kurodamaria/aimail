@@ -235,6 +235,34 @@ class TestNodeTransport(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("reachable", p.stdout)
 
+    def test_reply_routes_back_over_origin_node(self):
+        # Simulate an inbound message that carries an origin node (laptop).
+        status, data = http(self.base + "/node/messages", method="POST", token=TOKEN, payload={
+            "sender": "alice", "sender_node": "laptop", "receiver": "bob",
+            "topic": "origin_flow", "body": "hello from laptop",
+        })
+        self.assertEqual(status, 200, data)
+        msg_id = data["id"]
+
+        # Register the origin node (pointing at this same test server) so the reply has a route.
+        self.cli(self.server_dir, "node", "add", "laptop", "--url", self.base, "--token", TOKEN)
+
+        rc, out, err = self.cli(self.server_dir, "reply", str(msg_id), "--from", "bob",
+                                "--no-wakeup", "-c", "reply back")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("Delivered to alice@laptop", out)
+
+        import sqlite3
+        conn = sqlite3.connect(self.server_dir / "aimail.db")
+        row = conn.execute("SELECT sender_id, receiver_id, origin_node FROM messages "
+                           "WHERE topic = 'origin_flow_reply'").fetchone()
+        conn.close()
+        self.assertIsNotNone(row)
+        self.assertEqual(row[0], "bob")
+        self.assertEqual(row[1], "alice")
+        # sender_node defaults to the local node name remembered by serve --node
+        self.assertEqual(row[2], "gpu")
+
     def test_local_send_still_works(self):
         rc, out, err = self.cli(self.client_dir, "user", "register", "--id", "alice",
                                 "--client", "opencode", "--desc", "a", "--keywords", "a")
