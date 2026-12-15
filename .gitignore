@@ -29,6 +29,7 @@ wheels/
 *.db
 *.db-journal
 *.db-wal
+*.db-shm
 *.sqlite
 
 # Message payloads and attachments (transient runtime data)
