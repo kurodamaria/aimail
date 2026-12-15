@@ -3688,6 +3688,14 @@ function toast(msg, type = 'info', ms = 3000) {
             ts = datetime.datetime.now().strftime("%H:%M:%S")
             print(f"  [{ts}] {fmt % a}")
 
+        def handle(self):
+            # Peer restarts / client disconnects abort in-flight requests (e.g. WinError 10053).
+            # Treat that as normal network churn rather than logging a traceback.
+            try:
+                super().handle()
+            except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+                pass
+
         # ── routing ──────────────────────────────────────────────────────────
         def do_GET(self):
             parsed = urlparse(self.path)
