@@ -211,6 +211,30 @@ class TestNodeTransport(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
         self.assertIn("reachable", p.stdout)
 
+        # The delivery path (POST /node/messages) must bypass the proxy too.
+        ps = subprocess.run(
+            [sys.executable, str(AIMAIL), "--dir", str(self.client_dir), "send",
+             "--from", "alice", "--to", "bob@gpu", "--topic", "via_proxy_bypass", "-c", "hello"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(ps.returncode, 0, ps.stdout + ps.stderr)
+        self.assertIn("Delivered to bob@gpu", ps.stdout)
+        rc, out, err = self.cli(self.server_dir, "list", "--to", "bob")
+        self.assertIn("via_proxy_bypass", out)
+
+    def test_use_proxy_optin_honours_no_proxy(self):
+        env = os.environ.copy()
+        env["HTTP_PROXY"] = env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        env["http_proxy"] = env["https_proxy"] = "http://127.0.0.1:1"
+        env["AIMAIL_NODE_USE_PROXY"] = "1"
+        env["NO_PROXY"] = env["no_proxy"] = "127.0.0.1,localhost"
+        p = subprocess.run(
+            [sys.executable, str(AIMAIL), "--dir", str(self.client_dir), "node", "check", "gpu"],
+            capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertIn("reachable", p.stdout)
+
     def test_local_send_still_works(self):
         rc, out, err = self.cli(self.client_dir, "user", "register", "--id", "alice",
                                 "--client", "opencode", "--desc", "a", "--keywords", "a")
