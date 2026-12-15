@@ -33,12 +33,23 @@ class TestPiRegistration(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix="aimail-pi-")
         self.dir = Path(self._tmp.name)
         self.capture = self.dir / "pi_args.txt"
-        fake = self.dir / "fake_pi"
-        fake.write_text(
-            "#!/bin/sh\n"
-            'for a in "$@"; do printf "%s\\n" "$a"; done > "$PI_TEST_CAPTURE"\n'
-        )
-        fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
+        if os.name == "nt":
+            # cmd.exe cannot execute an extensionless #!/bin/sh script.
+            fake = self.dir / "fake_pi.bat"
+            fake.write_text(
+                "@echo off\r\n"
+                "setlocal\r\n"
+                '> "%PI_TEST_CAPTURE%" (\r\n'
+                "  for %%a in (%*) do echo %%~a\r\n"
+                ")\r\n"
+            )
+        else:
+            fake = self.dir / "fake_pi"
+            fake.write_text(
+                "#!/bin/sh\n"
+                'for a in "$@"; do printf "%s\\n" "$a"; done > "$PI_TEST_CAPTURE"\n'
+            )
+            fake.chmod(fake.stat().st_mode | stat.S_IXUSR)
         self.fake = fake
         self.env = os.environ.copy()
         self.env["AIMAIL_PI_BIN"] = str(fake)
@@ -100,6 +111,15 @@ class TestPiStaticConfig(unittest.TestCase):
             self.m.SKILL_TARGETS["pi"]["path"],
             Path.home() / ".agents" / "skills" / "aimail" / "SKILL.md",
         )
+
+    def test_detached_command_posix_vs_windows(self):
+        f = self.m.build_detached_command
+        # POSIX: prefix with exec (shell replaces itself)
+        self.assertEqual(f("pi -p x", is_windows=False), "exec pi -p x")
+        # already-prefixed stays as-is
+        self.assertEqual(f("exec pi -p x", is_windows=False), "exec pi -p x")
+        # Windows cmd.exe has no exec builtin: no prefix
+        self.assertEqual(f("pi -p x", is_windows=True), "pi -p x")
 
 
 if __name__ == "__main__":

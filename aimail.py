@@ -18,7 +18,9 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
-DEFAULT_MESSAGES_DIR = Path.home() / "Desktop" / "aimail"
+# Mailbox directory: AIMAIL_DIR / AIMAIL_MESSAGES_DIR override the default.
+_ENV_MAILBOX = os.environ.get("AIMAIL_DIR") or os.environ.get("AIMAIL_MESSAGES_DIR")
+DEFAULT_MESSAGES_DIR = Path(_ENV_MAILBOX).expanduser() if _ENV_MAILBOX else (Path.home() / "Desktop" / "aimail")
 MARKDOWN_SUBDIR = "markdown"
 ATTACHMENTS_SUBDIR = "attachments"
 DB_NAME = "aimail.db"
@@ -970,7 +972,10 @@ def resolve_binary(client_type: str) -> str:
     env_key = f"AIMAIL_{client_type.upper()}_BIN"
     override = os.environ.get(env_key, "").strip()
     if override:
-        first_token = shlex.split(override)[0] if shlex.split(override) else override
+        # POSIX-mode shlex treats backslashes as escapes, mangling native Windows paths
+        # (C:\Users\... -> C:Users...). Parse non-POSIX on Windows and strip quotes for validation.
+        tokens = shlex.split(override, posix=(os.name != "nt"))
+        first_token = (tokens[0] if tokens else override).strip('"').strip("'")
         if shutil.which(first_token) is None and not Path(first_token).exists():
             raise FileNotFoundError(
                 f"{env_key} is set to '{override}', but its executable '{first_token}' was not found."
@@ -984,6 +989,21 @@ def resolve_binary(client_type: str) -> str:
             f"Install it or set {env_key} to a custom command."
         )
     return exe
+
+
+def build_detached_command(final_cmd: str, is_windows: bool = None) -> str:
+    """
+    Build the shell command string for a detached wakeup.
+
+    On POSIX we prefix with 'exec ' so the shell replaces itself and proc.pid is the true
+    child process PID. Windows uses cmd.exe (via shell=True), which has no 'exec' builtin,
+    so the command is passed through unchanged there.
+    """
+    if is_windows is None:
+        is_windows = (os.name == "nt")
+    if is_windows or final_cmd.startswith("exec "):
+        return final_cmd
+    return f"exec {final_cmd}"
 
 
 def trigger_wakeup(receiver: str, sender: str, topic: str, file_path: str, messages_dir: Path, attachment: str = None, msg_id: int = None, force: bool = False):
@@ -1076,8 +1096,9 @@ def trigger_wakeup(receiver: str, sender: str, topic: str, file_path: str, messa
 
     if final_cmd:
         try:
-            # Prefix with 'exec ' so the shell replaces itself and proc.pid is the true child process PID
-            cmd_to_run = f"exec {final_cmd}" if not final_cmd.startswith("exec ") else final_cmd
+            # POSIX: 'exec ' lets the shell replace itself (proc.pid == child pid).
+            # Windows cmd.exe has no 'exec', so build_detached_command leaves it unprefixed.
+            cmd_to_run = build_detached_command(final_cmd)
             proc = subprocess.Popen(
                 cmd_to_run,
                 shell=True,
@@ -1179,6 +1200,29 @@ def _http_post_json(url, payload, token=None, timeout=20):
     data = json.dumps(payload).encode()
     req = urllib.request.Request(url, data=data, method="POST")
     req.add_header("Content-Type", "application/json")
+    if token:
+        req.add_header("Authorization", f"Bearer {token}")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        body = e.read().decode(errors="replace")
+        try:
+            obj = json.loads(body)
+        except Exception:
+            obj = {"error": body[:300]}
+        return e.code, obj
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+
+def _http_get_json(url, token=None, timeout=10):
+    """GET JSON from a node API. Returns (status, parsed_body); status 0 means connection failure."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(url, method="GET")
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     try:
@@ -2081,8 +2125,21 @@ def cmd_node(args):
                 updated_at = CURRENT_TIMESTAMP
         """, (node_id, base_url, args.token))
         conn.commit()
+        stored = cursor.execute("SELECT token FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+        token = stored["token"] if stored else args.token
         conn.close()
         print(f"✓ Node '{node_id}' → {base_url}")
+        # Best-effort probe: tell the user right away if the peer isn't reachable yet.
+        status, data = _http_get_json(base_url + "/node/health", token=token, timeout=3)
+        if status == 200 and data.get("ok"):
+            print(f"  reachable: node={data.get('node')} version={data.get('version')}")
+        elif status == 401:
+            print("  note: peer is reachable but rejected the token (401).", file=sys.stderr)
+        elif status == 0:
+            print(f"  note: peer not reachable yet ({data.get('error')}). "
+                  f"Check --url, the peer's --host, and firewalls.", file=sys.stderr)
+        else:
+            print(f"  note: peer responded HTTP {status}: {data.get('error') or data}", file=sys.stderr)
 
     elif action == "remove":
         cursor.execute("DELETE FROM nodes WHERE node_id = ?", (args.id,))
@@ -2093,6 +2150,70 @@ def cmd_node(args):
             print(f"✓ Removed node '{args.id}'.")
         else:
             print(f"No node named '{args.id}' was registered.")
+
+    elif action in ("users", "check"):
+        node_id = getattr(args, "id", None)
+        if node_id:
+            row = cursor.execute("SELECT * FROM nodes WHERE node_id = ?", (node_id,)).fetchone()
+            if not row:
+                conn.close()
+                print(f"Error: node '{node_id}' is not registered. Add it with:\n"
+                      f"  aimail node add {node_id} --url http://<host>:<port> [--token <secret>]",
+                      file=sys.stderr)
+                sys.exit(1)
+            rows = [row]
+        else:
+            rows = cursor.execute("SELECT * FROM nodes ORDER BY node_id ASC").fetchall()
+        conn.close()
+        if not rows:
+            print("No remote nodes registered. Add one with:\n"
+                  "  aimail node add <name> --url http://<host>:<port> [--token <secret>]")
+            return
+
+        if action == "check":
+            for r in rows:
+                base = (r["base_url"] or "").rstrip("/")
+                status, data = _http_get_json(base + "/node/health", token=r["token"], timeout=5)
+                if status == 200 and data.get("ok"):
+                    print(f"✓ {r['node_id']}: reachable — node={data.get('node')} "
+                          f"version={data.get('version')} api={data.get('api')} ({base})")
+                elif status == 401:
+                    print(f"✗ {r['node_id']}: reached {base} but token was rejected (401). Check --token.",
+                          file=sys.stderr)
+                elif status == 0:
+                    print(f"✗ {r['node_id']}: unreachable ({base}): {data.get('error')}", file=sys.stderr)
+                elif status == 404:
+                    print(f"✗ {r['node_id']}: {base} responded 404 — is that URL a node API (started with --node)?",
+                          file=sys.stderr)
+                else:
+                    print(f"✗ {r['node_id']}: HTTP {status} from {base}: {data.get('error') or data}",
+                          file=sys.stderr)
+            return
+
+        # action == "users": query each peer's /node/users
+        table_rows = []
+        for r in rows:
+            base = (r["base_url"] or "").rstrip("/")
+            status, data = _http_get_json(base + "/node/users", token=r["token"], timeout=8)
+            if status != 200 or not data.get("ok"):
+                print(f"✗ {r['node_id']}: failed to fetch users "
+                      f"(HTTP {status}: {data.get('error') or data})", file=sys.stderr)
+                continue
+            for u in data.get("users", []):
+                table_rows.append([
+                    r["node_id"], u.get("user_id", ""), u.get("client_type", ""),
+                    u.get("keywords", ""), u.get("description", ""),
+                ])
+        if not table_rows:
+            print("No remote users found.")
+            return
+        print(format_table(
+            headers=["NODE", "USER ID", "CLIENT", "KEYWORDS", "DESCRIPTION"],
+            rows=table_rows,
+            elastic_cols=[3, 4],
+            min_widths=[6, 10, 8, 16, 20],
+            max_widths=[14, 14, 10, None, None],
+        ))
 
     else:  # list
         cursor.execute("SELECT * FROM nodes ORDER BY node_id ASC")
@@ -2197,8 +2318,14 @@ def cmd_skill(args):
 
             try:
                 if mode == "symlink":
-                    dst.symlink_to(canonical_skill)
-                    print(f"  ✓ [{key}] Symlinked {dst} -> {canonical_skill}")
+                    try:
+                        dst.symlink_to(canonical_skill)
+                        print(f"  ✓ [{key}] Symlinked {dst} -> {canonical_skill}")
+                    except OSError as e:
+                        # e.g. Windows without Developer Mode: WinError 1314. Fall back to copy.
+                        shutil.copy2(canonical_skill, dst)
+                        print(f"  ⚠ [{key}] Symlink unavailable ({e}); copied instead "
+                              f"(re-run 'aimail skill install' after repo updates).")
                 else:
                     shutil.copy2(canonical_skill, dst)
                     print(f"  ✓ [{key}] Copied to {dst}")
@@ -4237,9 +4364,9 @@ def main():
     # serve
     p_serve = subparsers.add_parser("serve", help="Start the aimail web UI dashboard, or a peer node API with --node")
     p_serve.add_argument("--port", type=int, default=8765, help="Port to listen on (default: 8765)")
-    p_serve.add_argument("--host", default="127.0.0.1", help="Host address to bind to (default: 127.0.0.1)")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Host to bind (default: 127.0.0.1 — peers cannot reach you without 0.0.0.0 or a LAN/mesh address)")
     p_serve.add_argument("--open", action="store_true", help="Automatically open browser on launch")
-    p_serve.add_argument("--node", action="store_true", help="Run as a peer node REST API (deposit/pull only; requires --token)")
+    p_serve.add_argument("--node", action="store_true", help="Run as a peer node REST API (deposit/pull only, exclusive of the WebUI; requires --token)")
     p_serve.add_argument("--token", help="Bearer token required by the node API (required with --node)")
     p_serve.add_argument("--node-name", help="Node name advertised by --node (default: hostname)")
 
@@ -4253,6 +4380,10 @@ def main():
     p_n_list = p_node_sub.add_parser("list", help="List registered remote nodes")
     p_n_rm = p_node_sub.add_parser("remove", help="Remove a remote node")
     p_n_rm.add_argument("id", help="Node name")
+    p_n_users = p_node_sub.add_parser("users", help="List users on a remote node (or all registered nodes)")
+    p_n_users.add_argument("id", nargs="?", help="Node name (omit to query every registered node)")
+    p_n_check = p_node_sub.add_parser("check", help="Check connectivity/auth to a remote node (or all nodes)")
+    p_n_check.add_argument("id", nargs="?", help="Node name (omit to check every registered node)")
 
     # ui (shortcut to serve --open)
     p_ui = subparsers.add_parser("ui", help="Launch the aimail web dashboard and open it in the browser")

@@ -187,6 +187,16 @@ class TestNodeTransport(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("unknown node", err)
 
+    def test_node_check_reports_reachable(self):
+        rc, out, err = self.cli(self.client_dir, "node", "check", "gpu")
+        self.assertEqual(rc, 0)
+        self.assertIn("reachable", out)
+
+    def test_node_users_lists_remote_directory(self):
+        rc, out, err = self.cli(self.client_dir, "node", "users", "gpu")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("bob", out)
+
     def test_local_send_still_works(self):
         rc, out, err = self.cli(self.client_dir, "user", "register", "--id", "alice",
                                 "--client", "opencode", "--desc", "a", "--keywords", "a")
